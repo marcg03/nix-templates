@@ -3,6 +3,7 @@
 #
 #   make          desktop build -> build/desktop/$(NAME)
 #   make run      build and run it (from the project root, so assets/ is found)
+#   make dev      run it and watch src/ and assets/: every save shows up in the open window (Linux)
 #   make web      web build     -> build/web/  (index.html .js .wasm .data: copy this folder anywhere)
 #   make serve    web build, served on http://localhost:8000
 #   make clean
@@ -17,7 +18,7 @@ ASSETS_DIR ?= assets
 SRC    := $(wildcard src/*.c)
 ASSETS := $(shell find assets -type f 2>/dev/null)
 
-.PHONY: all run web serve install clean
+.PHONY: all run dev web serve install clean
 all: build/desktop/$(NAME)
 
 # ---- desktop: links raylib from the system (pkg-config) ---------------------------------
@@ -35,6 +36,41 @@ build/desktop-obj/%.o: src/%.c
 
 run: build/desktop/$(NAME)
 	./build/desktop/$(NAME)
+
+# ---- dev: the game as a shared library that dev/host.c swaps while the window stays open ---
+DEV_OBJ    := $(SRC:src/%.c=build/dev-obj/%.o) build/dev-obj/dev/game.o
+DEV_CFLAGS := $(CFLAGS) -std=gnu11 -Wall -Wextra -MMD -MP
+
+dev: build/dev/host build/dev/game.so
+	@rm -f build/dev/game.*.so
+	./build/dev/host
+
+build/dev/host: dev/host.c
+	@mkdir -p $(@D)
+	$(CC) $(DEV_CFLAGS) $(shell pkg-config --cflags raylib) $< $(shell pkg-config --libs raylib) -ldl -o $@
+
+# --wrap: calls to these go to dev/game.c, which keeps the window open between runs of main()
+DEV_WRAP := $(foreach f,SetConfigFlags InitWindow WindowShouldClose CloseWindow,-Wl,--wrap=$(f))
+
+# -z defs: a missing function is a link error here, not a failed load later
+build/dev/game.so: $(DEV_OBJ)
+	@mkdir -p $(@D)
+	$(CC) -shared -Wl,-Bsymbolic -Wl,-z,defs $(DEV_WRAP) $^ $(shell pkg-config --libs raylib) -lm $(LDLIBS) -o $@
+
+# The object gets the time the compile started, so a save during the compile is still newer.
+define DEV_COMPILE
+@mkdir -p $(@D)
+@touch $@.start
+$(CC) $(DEV_CFLAGS) -fPIC -DHOT_RELOAD $(shell pkg-config --cflags raylib) \
+	-DASSETS_DIR='"$(ASSETS_DIR)"' -c $< -o $@
+@touch -r $@.start $@
+endef
+
+build/dev-obj/%.o: src/%.c
+	$(DEV_COMPILE)
+
+build/dev-obj/dev/%.o: dev/%.c
+	$(DEV_COMPILE)
 
 install: build/desktop/$(NAME)
 	install -Dm755 build/desktop/$(NAME) $(PREFIX)/bin/$(NAME)
@@ -77,4 +113,4 @@ serve: web
 clean:
 	rm -rf build
 
--include $(DESKTOP_OBJ:.o=.d) $(WEB_OBJ:.o=.d)
+-include $(DESKTOP_OBJ:.o=.d) $(WEB_OBJ:.o=.d) $(DEV_OBJ:.o=.d) build/dev/host.d
